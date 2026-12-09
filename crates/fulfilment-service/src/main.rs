@@ -9,6 +9,7 @@
 use fulfilment_service::clients::{self, Orders};
 use fulfilment_service::config::{self, Config};
 use fulfilment_service::domain::OperatorAuth;
+use fulfilment_service::journey;
 use fulfilment_service::server::{self, AppState};
 use fulfilment_service::store::PgTasks;
 use fulfilment_service::{consumers, db, lifecycle};
@@ -73,8 +74,9 @@ async fn serve(config: &Config, tracer: SdkTracer) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let logger = Logger::stdout(&config.service_name);
+    let (port, metrics_port) = (config.port.to_string(), config.metrics_port.to_string());
     logger.info(
-        &[("port", &config.port.to_string())],
+        &[("port", &port), ("metrics_port", &metrics_port)],
         "fulfilment-service starting",
     );
     let metrics = Metrics::new(&config.service_name);
@@ -85,26 +87,44 @@ async fn serve(config: &Config, tracer: SdkTracer) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let store = PgTasks::new(pool);
+    // One set of instruments: the API's, the store's, the client's and the
+    // consumers' are served together on the metrics port.
+    let store = PgTasks::new(pool, &metrics);
     let state = AppState {
         store: store.clone(),
         auth: OperatorAuth::new(&config.operator_token, &config.operator_id),
         logger: logger.clone(),
+        metrics: metrics.clone(),
+        tracer: tracer.clone(),
     };
+    let (stop, stopped) = watch::channel(false);
+    let sampled = store.clone();
+    tokio::spawn(journey::sample(
+        journey::BacklogGauges::new(&metrics),
+        journey::SAMPLE_EVERY,
+        move || {
+            let store = sampled.clone();
+            async move { store.backlog().await }
+        },
+        stopped.clone(),
+    ));
     let telemetry = ConsumerTelemetry {
         tracer,
         logger: logger.clone(),
         metrics,
     };
-    let (stop, stopped) = watch::channel(false);
     let server = {
-        let (port, simulation, mut stopped) =
-            (config.port, config.simulation_enabled, stopped.clone());
+        let (port, metrics_port, simulation, mut stopped) = (
+            config.port,
+            config.metrics_port,
+            config.simulation_enabled,
+            stopped.clone(),
+        );
         async move {
             let until_stopped = async move {
                 let _ = stopped.wait_for(|stop| *stop).await;
             };
-            server::run(port, state, simulation, until_stopped).await
+            server::run(port, metrics_port, state, simulation, until_stopped).await
         }
     };
     let consumers = {
@@ -112,7 +132,11 @@ async fn serve(config: &Config, tracer: SdkTracer) -> ExitCode {
         async move { consumers::run(&bootstrap, store, orders, telemetry, stopped).await }
     };
     let signal = shutdown::signal(SERVICE);
-    if lifecycle::run_until_stopped(server, consumers, signal, stop, &logger).await {
+    if Box::pin(lifecycle::run_until_stopped(
+        server, consumers, signal, stop, &logger,
+    ))
+    .await
+    {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

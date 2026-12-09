@@ -89,7 +89,10 @@ async fn payment_events_decode_payment_authorized_only() {
 #[tokio::test]
 async fn payment_authorized_creates_the_task_from_the_orders_snapshot_once() {
     let postgres = Postgres::start();
-    let store = PgTasks::new(pool(&postgres).await);
+    let store = PgTasks::new(
+        pool(&postgres).await,
+        &telemetry::metrics::Metrics::new("fulfilment-service-test"),
+    );
     let callee = Callee::start().await;
     let (logger, logs) = captured_logger();
     let route = PaymentEvents::new(store.clone(), orders(&callee), logger);
@@ -108,7 +111,10 @@ async fn payment_authorized_creates_the_task_from_the_orders_snapshot_once() {
 #[tokio::test]
 async fn an_order_order_service_doesnt_know_or_cant_ship_is_skipped() {
     let postgres = Postgres::start();
-    let store = PgTasks::new(pool(&postgres).await);
+    let store = PgTasks::new(
+        pool(&postgres).await,
+        &telemetry::metrics::Metrics::new("fulfilment-service-test"),
+    );
     let callee = Callee::start().await;
     let (logger, logs) = captured_logger();
     let route = PaymentEvents::new(store.clone(), orders(&callee), logger);
@@ -193,7 +199,10 @@ async fn order_events_decode_order_cancelled_and_dead_letter_poison() {
 #[tokio::test]
 async fn order_cancelled_aborts_an_open_task_and_flags_a_dispatched_one() {
     let postgres = Postgres::start();
-    let store = PgTasks::new(pool(&postgres).await);
+    let store = PgTasks::new(
+        pool(&postgres).await,
+        &telemetry::metrics::Metrics::new("fulfilment-service-test"),
+    );
     let (logger, logs) = captured_logger();
     let route = OrderEvents::new(store.clone(), logger);
     let open = task(&store).await;

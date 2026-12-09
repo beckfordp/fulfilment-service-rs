@@ -22,7 +22,10 @@ const TOKEN: &str = "Bearer dev-operator-token";
 
 async fn store() -> (Postgres, PgTasks) {
     let postgres = Postgres::start();
-    let store = PgTasks::new(pool(&postgres).await);
+    let store = PgTasks::new(
+        pool(&postgres).await,
+        &telemetry::metrics::Metrics::new("fulfilment-service-test"),
+    );
     (postgres, store)
 }
 

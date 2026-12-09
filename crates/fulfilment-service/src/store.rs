@@ -8,9 +8,13 @@
 //! (`tests/support`); [`PgTasks`] is the Postgres one.
 
 use service_basics::outbox;
+use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgRow;
 use sqlx::types::Json;
-use sqlx::{FromRow, PgPool, Row};
+use sqlx::{FromRow, PgPool, Postgres, Row};
+use telemetry::metrics::{DbMetrics, Held, Metrics};
+
+use crate::journey::{Backlog, Journey};
 use std::future::Future;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -96,13 +100,49 @@ pub trait Tasks: Clone + Send + Sync + 'static {
 #[derive(Debug, Clone)]
 pub struct PgTasks {
     pool: PgPool,
+    db: DbMetrics,
+    journey: Journey,
 }
 
 impl PgTasks {
     /// Over `pool`, migrated.
     #[must_use]
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(pool: PgPool, metrics: &Metrics) -> Self {
+        Self {
+            pool,
+            db: DbMetrics::new(metrics, "postgresql", "fulfilment"),
+            journey: Journey::new(metrics),
+        }
+    }
+
+    /// A pooled connection, metered (`db.client.connection.*`, pool `fulfilment`).
+    async fn connection(&self) -> Result<Held<PoolConnection<Postgres>>, sqlx::Error> {
+        self.db.acquire(self.pool.acquire()).await
+    }
+
+    /// The open backlog per state: how many tasks and when the oldest entered
+    /// it (the Scala `BacklogGauges.postgresQuery`).
+    ///
+    /// # Errors
+    /// The database's.
+    pub async fn backlog(&self) -> Result<Vec<Backlog>, StoreError> {
+        let mut connection = self.connection().await?;
+        self.db
+            .timed("select", error_type, async {
+                let rows: Vec<(String, i64, Option<OffsetDateTime>)> = sqlx::query_as(
+                    "SELECT state, count(*), min(updated_at) FROM \"fulfilment_task\" \
+                     WHERE state IN ('PENDING', 'PICKING', 'PACKED') GROUP BY state",
+                )
+                .fetch_all(&mut **connection)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|(state, n, oldest)| {
+                        FulfilmentState::parse(&state).map(|state| (state, n, oldest))
+                    })
+                    .collect())
+            })
+            .await
     }
 }
 
@@ -198,47 +238,63 @@ impl Tasks for PgTasks {
         items: &[FulfilmentItem],
         address: &Address,
     ) -> Result<Task, StoreError> {
-        let inserted: Option<TaskRow> = sqlx::query_as(&format!(
-            "insert into \"fulfilment_task\" (order_id, state, items, shipping_address) \
-             values ($1, 'PENDING', $2, $3) on conflict (order_id) do nothing \
-             returning {TASK_COLUMNS}"
-        ))
-        .bind(order_id)
-        .bind(Json(items))
-        .bind(Json(address))
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some(row) = inserted {
-            return Ok(row.0);
-        }
-        let existing: TaskRow = sqlx::query_as(&format!(
-            "select {TASK_COLUMNS} from \"fulfilment_task\" where order_id = $1"
-        ))
-        .bind(order_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(existing.0)
+        let mut connection = self.connection().await?;
+        self.db
+            .timed("insert", error_type, async {
+                let inserted: Option<TaskRow> = sqlx::query_as(&format!(
+                    "insert into \"fulfilment_task\" (order_id, state, items, shipping_address) \
+                 values ($1, 'PENDING', $2, $3) on conflict (order_id) do nothing \
+                 returning {TASK_COLUMNS}"
+                ))
+                .bind(order_id)
+                .bind(Json(items))
+                .bind(Json(address))
+                .fetch_optional(&mut **connection)
+                .await?;
+                if let Some(row) = inserted {
+                    self.journey.created();
+                    return Ok(row.0);
+                }
+                let existing: TaskRow = sqlx::query_as(&format!(
+                    "select {TASK_COLUMNS} from \"fulfilment_task\" where order_id = $1"
+                ))
+                .bind(order_id)
+                .fetch_one(&mut **connection)
+                .await?;
+                Ok(existing.0)
+            })
+            .await
     }
 
     async fn get(&self, order_id: Uuid) -> Result<Option<Task>, StoreError> {
-        let row: Option<TaskRow> = sqlx::query_as(&format!(
-            "select {TASK_COLUMNS} from \"fulfilment_task\" where order_id = $1"
-        ))
-        .bind(order_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|row| row.0))
+        let mut connection = self.connection().await?;
+        self.db
+            .timed("select", error_type, async {
+                let row: Option<TaskRow> = sqlx::query_as(&format!(
+                    "select {TASK_COLUMNS} from \"fulfilment_task\" where order_id = $1"
+                ))
+                .bind(order_id)
+                .fetch_optional(&mut **connection)
+                .await?;
+                Ok(row.map(|row| row.0))
+            })
+            .await
     }
 
     async fn list(&self, state: Option<FulfilmentState>) -> Result<Vec<Task>, StoreError> {
-        let rows: Vec<TaskRow> = sqlx::query_as(&format!(
-            "select {TASK_COLUMNS} from \"fulfilment_task\" \
-             where ($1::text is null or state = $1) order by created_at"
-        ))
-        .bind(state.map(FulfilmentState::as_str))
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(|row| row.0).collect())
+        let mut connection = self.connection().await?;
+        self.db
+            .timed("select", error_type, async {
+                let rows: Vec<TaskRow> = sqlx::query_as(&format!(
+                    "select {TASK_COLUMNS} from \"fulfilment_task\" \
+                 where ($1::text is null or state = $1) order by created_at"
+                ))
+                .bind(state.map(FulfilmentState::as_str))
+                .fetch_all(&mut **connection)
+                .await?;
+                Ok(rows.into_iter().map(|row| row.0).collect())
+            })
+            .await
     }
 
     async fn transition(
@@ -246,52 +302,68 @@ impl Tasks for PgTasks {
         order_id: Uuid,
         command: &Command,
     ) -> Result<Result<Task, Failure>, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let before: Option<TaskRow> = sqlx::query_as(&format!(
-            "select {TASK_COLUMNS} from \"fulfilment_task\" where order_id = $1 for update"
-        ))
-        .bind(order_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(TaskRow(before)) = before else {
-            return Ok(Err(Failure::NotFound));
-        };
-        let now = OffsetDateTime::now_utc();
-        let next = match before.apply(command, now) {
-            Ok(next) => next,
-            Err(failure) => return Ok(Err(failure)),
-        };
-        let TaskRow(updated) = sqlx::query_as(&format!(
-            "update \"fulfilment_task\" set state = $1, tracking_no = $2, carrier = $3, \
-             failure_reason = $4, updated_at = now() where order_id = $5 \
-             returning {TASK_COLUMNS}"
-        ))
-        .bind(next.state.as_str())
-        .bind(&next.tracking_no)
-        .bind(&next.carrier)
-        .bind(&next.failure_reason)
-        .bind(order_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if let Some(event) = event_for(&updated, command, now)? {
-            // No span yet to parent consumers' traces.
-            outbox::write(&mut tx, &event, None).await?;
-        }
-        tx.commit().await?;
-        Ok(Ok(updated))
+        let mut connection = self.connection().await?;
+        self.db
+            .timed("update", error_type, async {
+                let mut tx = sqlx::Connection::begin(&mut **connection).await?;
+                let before: Option<TaskRow> = sqlx::query_as(&format!(
+                    "select {TASK_COLUMNS} from \"fulfilment_task\" where order_id = $1 for update"
+                ))
+                .bind(order_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(TaskRow(before)) = before else {
+                    return Ok(Err(Failure::NotFound));
+                };
+                let now = OffsetDateTime::now_utc();
+                let next = match before.apply(command, now) {
+                    Ok(next) => next,
+                    Err(failure) => return Ok(Err(failure)),
+                };
+                let TaskRow(updated) = sqlx::query_as(&format!(
+                    "update \"fulfilment_task\" set state = $1, tracking_no = $2, carrier = $3, \
+                 failure_reason = $4, updated_at = now() where order_id = $5 \
+                 returning {TASK_COLUMNS}"
+                ))
+                .bind(next.state.as_str())
+                .bind(&next.tracking_no)
+                .bind(&next.carrier)
+                .bind(&next.failure_reason)
+                .bind(order_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if let Some(event) = event_for(&updated, command, now)? {
+                    // No span yet to parent consumers' traces.
+                    outbox::write(&mut tx, &event, None).await?;
+                }
+                tx.commit().await?;
+                self.journey.moved(&before, &updated);
+                Ok(Ok(updated))
+            })
+            .await
     }
 
     async fn flag(&self, order_id: Uuid, reason: &str) -> Result<bool, StoreError> {
-        let flagged: Option<Uuid> = sqlx::query_scalar(
-            "insert into fulfilment_reconciliation (order_id, reason) select $1, $2 \
-             where exists (select 1 from \"fulfilment_task\" where order_id = $1) \
-             on conflict (order_id) do nothing returning order_id",
-        )
-        .bind(order_id)
-        .bind(reason)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(flagged.is_some())
+        let mut connection = self.connection().await?;
+        let result = self
+            .db
+            .timed("flag_reconciliation", error_type, async {
+                let flagged: Option<Uuid> = sqlx::query_scalar(
+                    "insert into fulfilment_reconciliation (order_id, reason) select $1, $2 \
+                 where exists (select 1 from \"fulfilment_task\" where order_id = $1) \
+                 on conflict (order_id) do nothing returning order_id",
+                )
+                .bind(order_id)
+                .bind(reason)
+                .fetch_optional(&mut **connection)
+                .await?;
+                Ok(flagged.is_some())
+            })
+            .await;
+        if let Ok(true) = result {
+            self.journey.flagged(reason);
+        }
+        result
     }
 
     async fn reconciliations(
@@ -299,16 +371,21 @@ impl Tasks for PgTasks {
         status: Option<ReconciliationStatus>,
         order_id: Option<Uuid>,
     ) -> Result<Vec<Reconciliation>, StoreError> {
-        let rows: Vec<ReconciliationRow> = sqlx::query_as(&format!(
-            "select {RECONCILIATION_COLUMNS} from fulfilment_reconciliation \
-             where ($1::text is null or status = $1) and ($2::uuid is null or order_id = $2) \
-             order by created_at desc, order_id"
-        ))
-        .bind(status.map(ReconciliationStatus::as_str))
-        .bind(order_id)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(|row| row.0).collect())
+        let mut connection = self.connection().await?;
+        self.db
+            .timed("select_reconciliations", error_type, async {
+                let rows: Vec<ReconciliationRow> = sqlx::query_as(&format!(
+                    "select {RECONCILIATION_COLUMNS} from fulfilment_reconciliation \
+                 where ($1::text is null or status = $1) and ($2::uuid is null or order_id = $2) \
+                 order by created_at desc, order_id"
+                ))
+                .bind(status.map(ReconciliationStatus::as_str))
+                .bind(order_id)
+                .fetch_all(&mut **connection)
+                .await?;
+                Ok(rows.into_iter().map(|row| row.0).collect())
+            })
+            .await
     }
 
     async fn resolve(
@@ -318,39 +395,59 @@ impl Tasks for PgTasks {
         note: Option<&str>,
         at: OffsetDateTime,
     ) -> Result<ResolveOutcome, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let resolved: Option<ReconciliationRow> = sqlx::query_as(&format!(
-            "update fulfilment_reconciliation set status = 'resolved', operator_id = $1, \
-             note = $2, resolved_at = $3 where order_id = $4 and status = 'open' \
-             returning {RECONCILIATION_COLUMNS}"
-        ))
-        .bind(operator)
-        .bind(note)
-        .bind(at)
-        .bind(order_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let outcome = if let Some(row) = resolved {
-            ResolveOutcome::Resolved(row.0)
-        } else {
-            let existing: Option<ReconciliationRow> = sqlx::query_as(&format!(
-                "select {RECONCILIATION_COLUMNS} from fulfilment_reconciliation \
-                 where order_id = $1"
-            ))
-            .bind(order_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            existing.map_or(ResolveOutcome::NotFound, |row| {
-                ResolveOutcome::AlreadyResolved(row.0)
+        let mut connection = self.connection().await?;
+        self.db
+            .timed("resolve_reconciliation", error_type, async {
+                let mut tx = sqlx::Connection::begin(&mut **connection).await?;
+                let resolved: Option<ReconciliationRow> = sqlx::query_as(&format!(
+                    "update fulfilment_reconciliation set status = 'resolved', operator_id = $1, \
+                 note = $2, resolved_at = $3 where order_id = $4 and status = 'open' \
+                 returning {RECONCILIATION_COLUMNS}"
+                ))
+                .bind(operator)
+                .bind(note)
+                .bind(at)
+                .bind(order_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let outcome = if let Some(row) = resolved {
+                    ResolveOutcome::Resolved(row.0)
+                } else {
+                    let existing: Option<ReconciliationRow> = sqlx::query_as(&format!(
+                        "select {RECONCILIATION_COLUMNS} from fulfilment_reconciliation \
+                     where order_id = $1"
+                    ))
+                    .bind(order_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    existing.map_or(ResolveOutcome::NotFound, |row| {
+                        ResolveOutcome::AlreadyResolved(row.0)
+                    })
+                };
+                tx.commit().await?;
+                Ok(outcome)
             })
-        };
-        tx.commit().await?;
-        Ok(outcome)
+            .await
     }
 
     async fn ping(&self, within: Duration) -> bool {
-        service_basics::postgres::ping(&self.pool, within)
+        self.db
+            .timed("ping", |_| "unavailable", async {
+                service_basics::postgres::ping(&self.pool, within).await
+            })
             .await
             .is_ok()
+    }
+}
+
+/// A failed operation's `error.type`: what the database refused, else the
+/// driver's kind (the Scala stores record the exception class).
+fn error_type(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::Database(sqlx::Error::Database(_)) => "database",
+        StoreError::Database(sqlx::Error::PoolTimedOut) => "pool_timed_out",
+        StoreError::Database(sqlx::Error::Io(_)) => "io",
+        StoreError::Database(_) => "driver",
+        StoreError::Json(_) => "json",
     }
 }

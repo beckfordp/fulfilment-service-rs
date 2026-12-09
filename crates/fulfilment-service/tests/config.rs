@@ -21,6 +21,7 @@ fn defaults() {
         from_env(&HashMap::new()).unwrap(),
         Config {
             port: 8080,
+            metrics_port: 9090,
             service_name: "fulfilment-service".to_owned(),
             postgres: PostgresConfig {
                 host: "localhost".to_owned(),
@@ -46,6 +47,7 @@ fn defaults() {
 fn every_variable_overrides_its_default() {
     let config = from_env(&env(&[
         ("FULFILMENT_SERVICE_PORT", "18080"),
+        ("FULFILMENT_SERVICE_METRICS_PORT", "19090"),
         ("FULFILMENT_SERVICE_NAME", "fulfilment-service-rs"),
         ("POSTGRES_HOST", "127.0.0.1"),
         ("POSTGRES_PORT", "15432"),
@@ -62,6 +64,7 @@ fn every_variable_overrides_its_default() {
     ]))
     .unwrap();
     assert_eq!(config.port, 18080);
+    assert_eq!(config.metrics_port, 19090);
     assert_eq!(config.service_name, "fulfilment-service-rs");
     assert_eq!(config.postgres.port, 15432);
     assert_eq!(config.kafka_bootstrap, "127.0.0.1:19092");

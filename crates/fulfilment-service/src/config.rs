@@ -16,6 +16,9 @@ use telemetry::config::tracing_from_env;
 /// The HTTP port's variable.
 pub const PORT_VARIABLE: &str = "FULFILMENT_SERVICE_PORT";
 
+/// The metrics port\'s variable (the scrape, `/metrics`).
+pub const METRICS_PORT_VARIABLE: &str = "FULFILMENT_SERVICE_METRICS_PORT";
+
 /// The simulate-next switch's variable.
 pub const SIMULATION_VARIABLE: &str = "FULFILMENT_SIMULATION_ENABLED";
 
@@ -24,6 +27,8 @@ pub const SIMULATION_VARIABLE: &str = "FULFILMENT_SIMULATION_ENABLED";
 pub struct Config {
     /// `FULFILMENT_SERVICE_PORT`: the HTTP API.
     pub port: u16,
+    /// Where `/metrics` is served (default 9090).
+    pub metrics_port: u16,
     /// `FULFILMENT_SERVICE_NAME`: `service.name` on spans, the logger name.
     pub service_name: String,
     /// `POSTGRES_*`.
@@ -50,6 +55,7 @@ pub fn from_env<S: BuildHasher>(env: &HashMap<String, String, S>) -> Result<Conf
     let mut problems = Vec::new();
     let text = |name: &str, default: &str| env.get(name).map_or(default, String::as_str).to_owned();
     let http_port = port(env, PORT_VARIABLE, 8080, &mut problems);
+    let metrics_port = port(env, METRICS_PORT_VARIABLE, 9090, &mut problems);
     let postgres = postgres(env, "fulfilment", &mut problems);
     let tracing = tracing_from_env(env, &mut problems);
     let simulation_enabled = match env.get(SIMULATION_VARIABLE).map(|raw| boolean(raw.trim())) {
@@ -69,6 +75,7 @@ pub fn from_env<S: BuildHasher>(env: &HashMap<String, String, S>) -> Result<Conf
     }
     Ok(Config {
         port: http_port,
+        metrics_port,
         service_name: text("FULFILMENT_SERVICE_NAME", "fulfilment-service"),
         postgres,
         kafka_bootstrap: text("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),

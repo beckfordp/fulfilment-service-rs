@@ -24,7 +24,7 @@ use axum::extract::State;
 use axum::http::{Request, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use fulfilment_service::clients::{self, Orders};
-use fulfilment_service::config::{PORT_VARIABLE, PostgresConfig};
+use fulfilment_service::config::{METRICS_PORT_VARIABLE, PORT_VARIABLE, PostgresConfig};
 use fulfilment_service::db;
 use fulfilment_service::domain::{
     Address, Command, Failure, FulfilmentItem, FulfilmentState, OperatorAuth, Reconciliation,
@@ -54,7 +54,7 @@ impl Service {
         Self(service_testing::Service::spawn(
             env!("CARGO_BIN_EXE_fulfilment-service"),
             PORT_VARIABLE,
-            extra,
+            &with_metrics_port(extra),
         ))
     }
 
@@ -63,7 +63,7 @@ impl Service {
         Self(service_testing::Service::start(
             env!("CARGO_BIN_EXE_fulfilment-service"),
             PORT_VARIABLE,
-            extra,
+            &with_metrics_port(extra),
         ))
     }
 }
@@ -84,7 +84,10 @@ impl DerefMut for Service {
 
 /// The service's store over `postgres`, migrated as the service migrates it.
 pub async fn store(postgres: &Postgres) -> PgTasks {
-    PgTasks::new(pool(postgres).await)
+    PgTasks::new(
+        pool(postgres).await,
+        &telemetry::metrics::Metrics::new("fulfilment-service-test"),
+    )
 }
 
 /// A pool on `postgres`, migrated as the service migrates it.
@@ -279,6 +282,10 @@ pub fn state<S: Tasks>(store: S) -> (AppState<S>, LogBuffer) {
         store,
         auth: OperatorAuth::new("dev-operator-token", "dev-operator"),
         logger,
+        metrics: telemetry::metrics::Metrics::new("fulfilment-service-test"),
+        tracer: telemetry::tracing::Tracing::new("fulfilment-service-test", None, 1.0)
+            .expect("tracing")
+            .tracer(),
     };
     (state, buffer)
 }
@@ -380,4 +387,16 @@ pub fn messages(buffer: &LogBuffer) -> Vec<String> {
         .iter()
         .map(|line| line["message"].as_str().unwrap().to_owned())
         .collect()
+}
+
+/// `extra`, with a fresh metrics port unless it names one.
+fn with_metrics_port<'a>(extra: &[(&'a str, String)]) -> Vec<(&'a str, String)> {
+    let mut env = extra.to_vec();
+    if !extra.iter().any(|(key, _)| *key == METRICS_PORT_VARIABLE) {
+        env.push((
+            METRICS_PORT_VARIABLE,
+            service_testing::free_port().to_string(),
+        ));
+    }
+    env
 }

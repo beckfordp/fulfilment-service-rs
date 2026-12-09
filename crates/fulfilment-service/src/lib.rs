@@ -12,6 +12,7 @@ pub mod db;
 pub mod docs;
 pub mod domain;
 pub mod events;
+pub mod journey;
 pub mod lifecycle;
 pub mod published;
 pub mod routes;

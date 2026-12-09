@@ -26,7 +26,10 @@ use uuid::Uuid;
 #[tokio::test]
 async fn a_task_is_created_once_per_order() {
     let postgres = Postgres::start();
-    let store = PgTasks::new(pool(&postgres).await);
+    let store = PgTasks::new(
+        pool(&postgres).await,
+        &telemetry::metrics::Metrics::new("fulfilment-service-test"),
+    );
     let order = Uuid::new_v4();
     let created = store.create(order, &items(), &address()).await.unwrap();
     assert_eq!(
@@ -85,7 +88,10 @@ async fn the_list_is_oldest_first_filtered_by_state() {
 async fn dispatch_and_failure_write_their_event_in_the_transaction() {
     let postgres = Postgres::start();
     let pool = pool(&postgres).await;
-    let store = PgTasks::new(pool.clone());
+    let store = PgTasks::new(
+        pool.clone(),
+        &telemetry::metrics::Metrics::new("fulfilment-service-test"),
+    );
     let shipped = task(&store).await;
     for command in [Command::StartPicking, Command::Pack] {
         store.transition(shipped, &command).await.unwrap().unwrap();
@@ -126,7 +132,10 @@ async fn dispatch_and_failure_write_their_event_in_the_transaction() {
 async fn a_refused_transition_changes_and_writes_nothing() {
     let postgres = Postgres::start();
     let pool = pool(&postgres).await;
-    let store = PgTasks::new(pool.clone());
+    let store = PgTasks::new(
+        pool.clone(),
+        &telemetry::metrics::Metrics::new("fulfilment-service-test"),
+    );
     let order = task(&store).await;
     let refused = store.transition(order, &Command::Pack).await.unwrap();
     assert!(
